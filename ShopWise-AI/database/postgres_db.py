@@ -14,6 +14,7 @@ import random
 import re
 import psycopg2
 from psycopg2.extras import DictCursor
+from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -88,11 +89,10 @@ class _PGConnection:
         self.raw.close()
 
 
-_ready = True
+_connection_pool = None
 
 
-def init_db() -> None:
-    """Verify the configured Supabase PostgreSQL connection; schema is managed by migrations."""
+def _get_db_url() -> str:
     url = os.environ.get("DATABASE_URL")
     if not url:
         try:
@@ -100,36 +100,59 @@ def init_db() -> None:
             url = st.secrets.get("DATABASE_URL")
         except Exception:
             url = None
+
     if not url:
-        raise RuntimeError("DATABASE_URL is missing. Add it in Streamlit Cloud → Settings → Secrets.")
-    raw = psycopg2.connect(url, connect_timeout=10)
-    raw.close()
+        raise RuntimeError(
+            "DATABASE_URL is missing. Add it in Streamlit Cloud → Settings → Secrets."
+        )
+
+    return url
+
+
+def _get_pool():
+    global _connection_pool
+
+    if _connection_pool is None:
+        _connection_pool = ThreadedConnectionPool(
+            minconn=1,
+            maxconn=5,
+            dsn=_get_db_url(),
+            connect_timeout=10,
+        )
+
+    return _connection_pool
+
+
+def init_db() -> None:
+    """Verify the configured Supabase PostgreSQL connection."""
+    pool = _get_pool()
+    raw = pool.getconn()
+
+    try:
+        with raw.cursor() as cur:
+            cur.execute("SELECT 1")
+    finally:
+        pool.putconn(raw, close=bool(raw.closed))
 
 
 @contextmanager
 def get_conn(write: bool = False):
-    """Open one PostgreSQL transaction; commit on success and roll back on failure."""
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        try:
-            import streamlit as st
-            url = st.secrets.get("DATABASE_URL")
-        except Exception:
-            url = None
-    if not url:
-        raise RuntimeError("DATABASE_URL is not configured in Streamlit secrets.")
-    raw = psycopg2.connect(url, connect_timeout=10)
-    raw.autocommit = False
+    """Reuse a pooled PostgreSQL connection for each transaction."""
+    pool = _get_pool()
+    raw = pool.getconn()
     conn = _PGConnection(raw)
+
     try:
+        raw.autocommit = False
         yield conn
         raw.commit()
+
     except BaseException:
         raw.rollback()
         raise
-    finally:
-        conn.close()
 
+    finally:
+        pool.putconn(raw, close=bool(raw.closed))
 
 def _q(sql: str, params: tuple | list = ()) -> pd.DataFrame:
     with get_conn() as conn:
